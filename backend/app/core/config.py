@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     celery_broker_url: str = "redis://localhost:6379/1"
     celery_result_backend: str = "redis://localhost:6379/2"
+    celery_enabled: bool = False
     google_api_key: str | None = None
     chat_model: str | None = None
     embedding_model: str | None = None
@@ -37,7 +38,7 @@ class Settings(BaseSettings):
     pdf_render_dpi: int = 180
     oda_file_converter_path: str | None = None
     cad_conversion_timeout: int = 180
-    cad_output_version: str = "R2018"
+    cad_output_version: str = "ACAD2018"
     retrieval_top_k: int = 10
     cors_origins: str = "http://localhost:5173"
 

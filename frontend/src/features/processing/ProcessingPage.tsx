@@ -1,0 +1,3 @@
+import { Activity } from 'lucide-react'; import { PageHeader } from '../../components/shared/PageHeader'; import { EmptyState } from '../../components/feedback/States';
+export function ProcessingPage() { return <><PageHeader eyebrow="WORKSPACE / ACTIVITY" title="Processing activity" description="Monitor document jobs without inventing activity records."/><section className="panel"><EmptyState title="Activity feed is not available yet" detail="The current backend exposes per-document status, but not a project-wide processing activity endpoint. Use the document library for live status." icon={<Activity size={22}/>}/></section></>; }
+
