@@ -22,7 +22,6 @@ class Settings(BaseSettings):
     chat_model: str | None = None
     embedding_model: str | None = None
     pdf_read_model: str | None = None
-    cad_vision_model: str | None = None
     embedding_dimensions: int = 768
     ai_temperature: float = 0
     ai_max_retries: int = 2
@@ -36,9 +35,6 @@ class Settings(BaseSettings):
     max_upload_size_mb: int = 500
     max_documents_per_project: int = 100
     pdf_render_dpi: int = 180
-    oda_file_converter_path: str | None = None
-    cad_conversion_timeout: int = 180
-    cad_output_version: str = "ACAD2018"
     retrieval_top_k: int = 10
     cors_origins: str = "http://localhost:5173"
 

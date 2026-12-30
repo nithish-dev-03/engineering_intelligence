@@ -7,7 +7,7 @@ from .core.config import get_settings
 from .database import SessionLocal, get_db
 from .models import Document, DocumentRevision, EvidenceRecord, ProcessingJob, Project, StructuralMember
 from .schemas import DocumentOut, EvidenceOut, MemberOut, ProjectCreate, ProjectOut, ProjectUpdate
-from .services.file_validation import validate_and_hash
+from .services.file_validation import stream_upload
 from .services.assistant import evidence_answer
 from .services.processing import process_document
 from .services.member_extraction import normalize_members
@@ -60,11 +60,11 @@ def list_documents(project_id: UUID, db: Session = Depends(get_db)): return db.q
 @router.post("/projects/{project_id}/documents", response_model=DocumentOut, status_code=201)
 async def upload_document(project_id: UUID, background_tasks: BackgroundTasks, file: UploadFile = File(...), db: Session = Depends(get_db)):
     if not db.get(Project, project_id): raise HTTPException(404, "Project not found")
-    digest, size, suffix = await validate_and_hash(file, settings.max_upload_size_mb * 1024 * 1024)
-    if db.query(Document).filter_by(project_id=project_id, content_hash=digest).first(): raise HTTPException(409, "Identical document content already exists in this project")
-    document_id = uuid4(); safe_name = f"{document_id}{suffix}"; destination = settings.upload_dir / str(project_id) / safe_name; destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.open("wb") as output:
-        while chunk := await file.read(1024 * 1024): output.write(chunk)
+    document_id = uuid4(); safe_name = f"{document_id}{Path(file.filename or '').suffix.lower()}"; destination = settings.upload_dir / str(project_id) / safe_name; destination.parent.mkdir(parents=True, exist_ok=True)
+    digest, size, suffix = await stream_upload(file, settings.max_upload_size_mb * 1024 * 1024, destination)
+    if db.query(Document).filter_by(project_id=project_id, content_hash=digest).first():
+        destination.unlink(missing_ok=True)
+        raise HTTPException(409, "Identical document content already exists in this project")
     document = Document(id=document_id, project_id=project_id, original_filename=Path(file.filename or safe_name).name, storage_key=str(destination), extension=suffix, content_hash=digest, size_bytes=size)
     db.add(document); db.flush(); db.add(DocumentRevision(document_id=document.id, revision_number=1, storage_key=str(destination), content_hash=digest)); job = ProcessingJob(document_id=document.id, queue=f"{suffix[1:]}_processing"); db.add(job); db.commit(); db.refresh(document)
     if settings.celery_enabled: process_document_task.delay(str(document.id), str(job.id))
@@ -121,14 +121,6 @@ def list_members(project_id: UUID, db: Session = Depends(get_db)): return db.que
 @router.post("/projects/{project_id}/members/rebuild")
 def rebuild_members(project_id: UUID, db: Session = Depends(get_db)):
     if not db.get(Project, project_id): raise HTTPException(404, "Project not found")
-    cad_documents = db.query(Document).filter(Document.project_id == project_id, Document.extension.in_([".dwg", ".dxf"])).all()
-    has_detailed_cad = db.query(EvidenceRecord).filter(EvidenceRecord.project_id == project_id, EvidenceRecord.source_type == "cad_entity").first()
-    if cad_documents and not has_detailed_cad:
-        for document in cad_documents:
-            db.query(EvidenceRecord).filter(EvidenceRecord.document_id == document.id).delete(synchronize_session=False)
-            job = ProcessingJob(document_id=document.id, queue="cad_reprocess")
-            db.add(job); db.flush()
-            process_document(db, document, job)
     count = normalize_members(db, project_id); db.commit()
     return {"project_id": project_id, "member_count": count}
 

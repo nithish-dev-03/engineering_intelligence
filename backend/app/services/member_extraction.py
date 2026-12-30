@@ -84,7 +84,7 @@ def _ai_attributes(db: Session, member_id: str, member_type: str, records: list[
         model = configured_chat_model()
     except (ModelConfigurationError, Exception):
         return None
-    evidence = "\n\n".join(f"EVIDENCE_ID={record.id}\nSOURCE={record.source_type}\nLOCATION={record.location}\n{(record.original_text or '')[:6000]}" for record in records[:20])
+    evidence = "\n\n".join(f"EVIDENCE_ID={record.id}\nSOURCE={record.source_type}\nLOCATION={record.location}\n{(record.original_text or '')[:3500]}" for record in records[:8])
     prompt = f"""You are extracting structured engineering data from source evidence.\nMember ID: {member_id}\nMember type: {member_type}\n\nReturn ONLY a valid JSON object. Create dynamic snake_case keys for every field explicitly tied to {member_id}. Use descriptive names such as beam_width, beam_depth, span_length, offset_start, offset_end, pedestal_width, reinforcement_top, reinforcement_bottom, links_spacing, cover, level, coordinates, and notes when those values are explicitly present. Do not collect dimensions belonging to other members, rooms, grids, openings, or general notes. Do not use a generic dimensions array when the source identifies width, depth, length, thickness, or offset. Do not infer, calculate, or invent values. For each field use this shape: {{\"value\": <source value>, \"unit\": <unit or null>, \"source_evidence_ids\": [<IDs>], \"confidence\": \"high|medium|low\"}}. If a field is not explicitly available, omit it.\n\nSOURCE EVIDENCE:\n{evidence}"""
     try:
         content_parts = [{"type": "text", "text": prompt}]
@@ -94,12 +94,12 @@ def _ai_attributes(db: Session, member_id: str, member_type: str, records: list[
             seen_pages = set()
             for record in records:
                 page_number = record.location.get("page_number") if isinstance(record.location, dict) else None
-                if record.source_type != "pdf" or not page_number or page_number in seen_pages or len(seen_pages) >= 3: continue
+                if record.source_type != "pdf" or not page_number or page_number in seen_pages or len(seen_pages) >= 1: continue
                 document = db.get(Document, record.document_id)
                 if not document: continue
                 pdf = fitz.open(document.storage_key)
                 page = pdf.load_page(int(page_number) - 1)
-                pixmap = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
+                pixmap = page.get_pixmap(matrix=fitz.Matrix(1.0, 1.0), alpha=False)
                 image = base64.b64encode(pixmap.tobytes("png")).decode("ascii")
                 content_parts.append({"type": "text", "text": f"Reference image for evidence {record.id}, page {page_number}. Inspect this image for dimensions, offsets, reinforcement, levels, and callouts tied to {member_id}."})
                 content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"}})
@@ -120,7 +120,7 @@ def _canonical(prefix: str, number: str) -> str:
     return f"{prefix.upper()}-{number.upper()}"
 
 
-def normalize_members(db: Session, project_id: UUID) -> int:
+def normalize_members(db: Session, project_id: UUID, use_ai: bool = True) -> int:
     """Create/update member records from extracted drawing evidence.
 
     This is deterministic by design: values are copied from source text and
@@ -146,7 +146,8 @@ def normalize_members(db: Session, project_id: UUID) -> int:
             continue
         member_records = [record for record in records if member_id.replace("-", "") in (record.original_text or "").upper().replace("-", "")]
         deterministic_attributes = _deterministic_attributes(member_id, member_records, item["evidence_ids"], item["dimensions"], item["levels"])
-        ai_attributes = _ai_attributes(db, member_id, sorted(item["types"])[0], member_records)
+        has_deterministic_data = any(key != "member_specific_data" for key in deterministic_attributes)
+        ai_attributes = _ai_attributes(db, member_id, sorted(item["types"])[0], member_records) if use_ai and not has_deterministic_data else None
         attributes = {**deterministic_attributes, **(ai_attributes or {})}
         attributes["_provenance"] = {"extraction": "ai_assisted" if ai_attributes else "deterministic_source_text", "source_evidence_ids": sorted(set(item["evidence_ids"])), "requires_review": True}
         if member is None:

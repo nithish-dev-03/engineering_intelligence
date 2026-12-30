@@ -9,7 +9,7 @@ import { MarkdownContent } from '../../components/shared/MarkdownContent';
 
 type Source = { evidence_id: string; source_type: string; location: Record<string, unknown>; location_label?: string; excerpt?: string; original_text?: string; attributes?: Record<string, unknown>; status: never };
 type Message = { id: string; role: 'user' | 'assistant'; text: string; verified?: boolean; sources?: Source[] };
-const prompts = ['Get F3 details', 'Find footing dimensions', 'Compare F1 and F2', 'Show missing information', 'Show the source for F3 thickness', 'Inspect available CAD information'];
+const prompts = ['Get F3 details', 'Find footing dimensions', 'Compare F1 and F2', 'Show missing information', 'Show the source for F3 thickness'];
 
 export function AssistantPage() {
   const { projectId = '' } = useParams();

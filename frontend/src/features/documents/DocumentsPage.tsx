@@ -8,7 +8,7 @@ import { useDeleteDocumentMutation, useGetDocumentsQuery, useRetryDocumentMutati
 import { formatBytes, formatDate } from '../../lib/formatters';
 import { errorMessage } from '../../store/api/baseApi';
 
-const allowed = ['.pdf', '.xlsx', '.xlsm', '.dwg', '.dxf'];
+const allowed = ['.pdf', '.xlsx', '.xlsm'];
 
 export function DocumentsPage() {
   const { projectId = '' } = useParams();
@@ -35,14 +35,14 @@ export function DocumentsPage() {
   };
 
   return <>
-    <PageHeader eyebrow="PROJECT / DOCUMENTS" title="Document library" description="Upload and monitor PDF, Excel, DWG, and DXF source files." actions={<>
+    <PageHeader eyebrow="PROJECT / DOCUMENTS" title="Document library" description="Upload and monitor PDF and Excel source files." actions={<>
       <button className="button secondary" onClick={() => refetch()}><RefreshCw size={15} />Refresh</button>
       <button className="button primary" onClick={() => input.current?.click()}><UploadCloud size={15} />Upload files</button>
       <input ref={input} hidden type="file" multiple accept={allowed.join(',')} onChange={(event) => event.target.files && addFiles(event.target.files)} />
     </>} />
     {message && <div className="inline-error page-notice"><AlertTriangle size={16} />{message}</div>}
     {uploadState.isLoading && <div className="upload-progress"><UploadCloud size={16} />Uploading file… processing continues in the background.</div>}
-    <div className="upload-drop" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); addFiles(event.dataTransfer.files); }}><UploadCloud size={23} /><strong>Drop engineering documents here</strong><span>PDF, XLSX, XLSM, DWG, and DXF · max 500 MB per file</span></div>
+    <div className="upload-drop" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); addFiles(event.dataTransfer.files); }}><UploadCloud size={23} /><strong>Drop engineering documents here</strong><span>PDF, XLSX, and XLSM · max 500 MB per file</span></div>
     {isLoading ? <LoadingState label="Loading documents…" /> : isError ? <ErrorState message="Documents could not be loaded for this project." /> : docs.length === 0 ? <EmptyState title="No documents in this project" detail="Upload a source document to begin extraction." icon={<FileText size={22} />} /> :
       <div className="panel table-wrap"><table><thead><tr><th>Document</th><th>Type</th><th>Size</th><th>Revision</th><th>Status</th><th>Uploaded</th><th>Actions</th></tr></thead><tbody>{docs.map((doc) => <tr key={doc.id}>
         <td><div className="table-primary"><FileText size={16} /><span><strong>{doc.original_filename}</strong><small>{doc.content_hash.slice(0, 12)}…</small></span></div></td><td>{doc.extension.replace('.', '').toUpperCase()}</td><td>{formatBytes(doc.size_bytes)}</td><td>r{doc.current_revision}</td>
