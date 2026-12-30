@@ -129,7 +129,21 @@ def rebuild_members(project_id: UUID, db: Session = Depends(get_db)):
 @router.get("/projects/{project_id}/members/{member_id}/evidence", response_model=list[EvidenceOut])
 def member_evidence(project_id: UUID, member_id: str, db: Session = Depends(get_db)):
     normalized = member_id.replace("-", "")
-    return db.query(EvidenceRecord).filter(EvidenceRecord.project_id == project_id, or_(EvidenceRecord.original_text.ilike(f"%{member_id}%"), EvidenceRecord.original_text.ilike(f"%{normalized}%"))).order_by(EvidenceRecord.created_at.desc()).limit(30).all()
+    return (
+        db.query(EvidenceRecord)
+        .join(DocumentRevision, EvidenceRecord.revision_id == DocumentRevision.id)
+        .join(Document, DocumentRevision.document_id == Document.id)
+        .filter(
+            EvidenceRecord.project_id == project_id,
+            EvidenceRecord.document_id == Document.id,
+            Document.project_id == project_id,
+            DocumentRevision.is_current.is_(True),
+            or_(EvidenceRecord.original_text.ilike(f"%{member_id}%"), EvidenceRecord.original_text.ilike(f"%{normalized}%")),
+        )
+        .order_by(EvidenceRecord.created_at.desc())
+        .limit(30)
+        .all()
+    )
 
 @router.post("/projects/{project_id}/schemas", response_model=OutputSchemaOut, status_code=201)
 def create_output_schema(project_id: UUID, payload: OutputSchemaCreate, db: Session = Depends(get_db)):
@@ -189,8 +203,12 @@ def structural_query(project_id: UUID, payload: StructuralQueryRequest, db: Sess
         definition = saved.schema_definition; schema_version = saved.version
     else:
         definition = payload.schema_definition
-    try: return execute_structural_query(db, project_id, payload.message, definition, schema_id, schema_version)
-    except SchemaValidationError as exc: raise HTTPException(422, str(exc)) from exc
+    try:
+        result = execute_structural_query(db, project_id, payload.message, definition, schema_id, schema_version)
+        db.commit()
+        return result
+    except SchemaValidationError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 @router.get("/projects/{project_id}/assistant/queries/{query_id}")
 def get_structural_query(project_id: UUID, query_id: UUID, db: Session = Depends(get_db)):

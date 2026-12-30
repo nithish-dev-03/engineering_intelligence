@@ -6,7 +6,7 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
-from ..models import Document, EvidenceRecord, StructuralMember
+from ..models import Document, DocumentRevision, EvidenceRecord, StructuralMember
 from ..ai.model_factory import configured_chat_model, ModelConfigurationError
 
 
@@ -126,7 +126,18 @@ def normalize_members(db: Session, project_id: UUID, use_ai: bool = True) -> int
     This is deterministic by design: values are copied from source text and
     marked for review rather than presented as approved engineering data.
     """
-    records = db.query(EvidenceRecord).filter(EvidenceRecord.project_id == project_id).all()
+    records = (
+        db.query(EvidenceRecord)
+        .join(DocumentRevision, EvidenceRecord.revision_id == DocumentRevision.id)
+        .join(Document, DocumentRevision.document_id == Document.id)
+        .filter(
+            EvidenceRecord.project_id == project_id,
+            EvidenceRecord.document_id == Document.id,
+            Document.project_id == project_id,
+            DocumentRevision.is_current.is_(True),
+        )
+        .all()
+    )
     grouped: dict[str, dict] = defaultdict(lambda: {"types": set(), "evidence_ids": [], "dimensions": set(), "levels": set()})
 
     for record in records:

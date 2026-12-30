@@ -1,6 +1,6 @@
 import re
 from sqlalchemy.orm import Session
-from ..models import EvidenceRecord
+from ..models import Document, DocumentRevision, EvidenceRecord
 
 DIMENSION_RE = re.compile(r"\b\d{2,5}\s*[xX×]\s*\d{2,5}\b")
 
@@ -17,7 +17,18 @@ def _location_label(location: dict) -> str:
     return "uploaded evidence"
 
 def evidence_answer(db: Session, project_id, question: str) -> dict:
-    member_ids = re.findall(r"\b[A-Z]{1,4}\d+\b", question.upper()); query = db.query(EvidenceRecord).filter(EvidenceRecord.project_id == project_id)
+    member_ids = re.findall(r"\b[A-Z]{1,4}\d+\b", question.upper())
+    query = (
+        db.query(EvidenceRecord)
+        .join(DocumentRevision, EvidenceRecord.revision_id == DocumentRevision.id)
+        .join(Document, DocumentRevision.document_id == Document.id)
+        .filter(
+            EvidenceRecord.project_id == project_id,
+            EvidenceRecord.document_id == Document.id,
+            Document.project_id == project_id,
+            DocumentRevision.is_current.is_(True),
+        )
+    )
     if member_ids: query = query.filter(*[EvidenceRecord.original_text.ilike(f"%{member}%") for member in member_ids])
     records = query.order_by(EvidenceRecord.created_at.desc()).limit(12).all()
     if not records: return {"answer": "I could not find a matching statement in the uploaded project evidence. Try a member ID such as F3, or ask about a specific document page.", "verified": False, "sources": []}

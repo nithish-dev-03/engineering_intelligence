@@ -4,7 +4,10 @@ from uuid import UUID, uuid4
 from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, JSON, func, UniqueConstraint, Boolean
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from pgvector.sqlalchemy import Vector
+from .core.config import get_settings
 from .database import Base
+
+EMBEDDING_DIMENSIONS = get_settings().embedding_dimensions
 
 class ProcessingStatus(StrEnum): pending="pending"; processing="processing"; completed="completed"; failed="failed"; skipped="skipped"
 class EvidenceStatus(StrEnum): extracted="extracted"; ai_interpreted="ai_interpreted"; inferred="inferred"; conflicting="conflicting"; missing="missing"; reviewed="reviewed"; approved="approved"; superseded="superseded"
@@ -104,8 +107,9 @@ class DocumentChunk(Base):
     chunk_index: Mapped[int] = mapped_column(Integer)
     content: Mapped[str] = mapped_column(Text)
     chunk_metadata: Mapped[dict] = mapped_column("metadata", JSON, default=dict)
-    embedding: Mapped[list | None] = mapped_column(Vector(768))
+    embedding: Mapped[list | None] = mapped_column(Vector(EMBEDDING_DIMENSIONS))
     embedding_model: Mapped[str | None] = mapped_column(String(200))
+    embedding_dimensions: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     __table_args__ = (UniqueConstraint("revision_id", "chunk_index", name="uq_revision_chunk"),)
 
