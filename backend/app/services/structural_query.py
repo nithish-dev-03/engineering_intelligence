@@ -11,6 +11,11 @@ from sqlalchemy.orm import Session
 
 from ..ai.model_factory import ModelConfigurationError, configured_chat_model
 from ..core.config import get_settings
+from ..formulas import (
+    canonical_unit_symbol,
+    evaluate_member_formulas,
+    validate_object_formulas,
+)
 from ..models import Document, DocumentRevision, EvidenceRecord, StructuralMember, StructuralQuery
 from ..retrieval.hybrid_search import retrieve_evidence
 from .dynamic_schema import (
@@ -783,6 +788,59 @@ def _find_field_ai_citations(ai_evidence: Any, member_id: str, field_name: str) 
     return list(dict.fromkeys(citations))
 
 
+def _strip_formula_fields_for_ai(effective_schema: dict[str, Any], formula_fields: set[str]) -> dict[str, Any]:
+    """Exclude formula-derived fields from the AI prompt so the AI never calculates them."""
+    if not formula_fields:
+        return effective_schema
+    cleaned = copy.deepcopy(effective_schema)
+    target = cleaned.get("items") if cleaned.get("type") == "array" else cleaned
+    if isinstance(target, dict) and isinstance(target.get("properties"), dict):
+        target["properties"] = {
+            key: value for key, value in target["properties"].items() if key not in formula_fields
+        }
+        if isinstance(target.get("required"), list):
+            target["required"] = [key for key in target["required"] if key not in formula_fields]
+    return cleaned
+
+
+def _declared_field_unit(field_schema: Any) -> str | None:
+    if not isinstance(field_schema, dict) or field_schema.get("unit") is None:
+        return None
+    try:
+        return canonical_unit_symbol(field_schema["unit"])
+    except Exception:
+        return None
+
+
+def _attach_blocked_formula(
+    conflicts: list[dict[str, Any]],
+    member_id: str,
+    formula_field: str,
+    conflicting_deps: list[str],
+    formula_deps_map: dict[str, list[str]],
+) -> None:
+    """Annotate root upstream conflict record(s) with the dependent blocked formula field."""
+    # Walk upstream through formula dependencies to find the source field conflict(s).
+    roots: set[str] = set()
+    stack = list(conflicting_deps)
+    visited: set[str] = set()
+    while stack:
+        current = stack.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        if current in formula_deps_map:
+            stack.extend(formula_deps_map[current])
+        else:
+            roots.add(current)
+
+    for conflict in conflicts:
+        if conflict.get("member") == member_id and conflict.get("field") in roots:
+            blocked = conflict.setdefault("blocked_formulas", [])
+            if formula_field not in blocked:
+                blocked.append(formula_field)
+
+
 def execute_structural_query(
     db: Session,
     project_id: UUID,
@@ -817,6 +875,9 @@ def execute_structural_query(
 
     properties = item_schema.get("properties", {})
     effective_properties = effective_item_schema.get("properties", {})
+    compiled_formulas, formula_order = validate_object_formulas(properties)
+    formula_field_set = set(compiled_formulas.keys())
+    formula_deps_map = {name: cf.dependencies for name, cf in compiled_formulas.items()}
     member_key = next((key for key in properties if key.lower() in {"member", "member_id", "identifier", "id"}), None)
 
     rows: list[dict[str, Any]] = []
@@ -829,6 +890,11 @@ def execute_structural_query(
     retrieval_diagnostics: list[dict[str, Any]] = []
 
     target_member_ids = member_ids if member_ids else ([""] if root_kind == "object" else [])
+    member_extracted_values: list[dict[str, Any]] = []
+    member_extracted_units: list[dict[str, str | None]] = []
+    member_conflicted_fields: list[set[str]] = []
+    member_missing_fields: list[set[str]] = []
+    member_field_provenance: list[dict[str, dict[str, Any]]] = []
 
     for member_id in target_member_ids:
         member = _member_lookup(db, project_id, member_id) if member_id else None
@@ -857,21 +923,49 @@ def execute_structural_query(
             ai_records_by_id[str(record.id)] = record
 
         row: dict[str, Any] = {}
+        extracted_vals: dict[str, Any] = {}
+        extracted_units: dict[str, str | None] = {}
+        conflicted_fields: set[str] = set()
+        missing_fields_set: set[str] = set()
+        field_prov: dict[str, dict[str, Any]] = {}
+
         for field_name in properties:
-            if field_name == member_key:
-                row[field_name] = member_id if member_id else None
-                if not member_id:
-                    missing.append({"member": None, "field": field_name, "reason": "no_matching_member"})
+            # Formula-derived fields are calculated deterministically AFTER extraction & validation.
+            if field_name in formula_field_set:
+                row[field_name] = None
                 continue
 
-            if not member_id:
-                row[field_name] = None
-                missing.append({"member": None, "field": field_name, "reason": "no_supporting_evidence"})
+            if field_name == member_key:
+                row[field_name] = member_id if member_id else None
+                field_prov[field_name] = {
+                    "value": row[field_name],
+                    "unit": None,
+                    "origin": "identifier",
+                    "evidence_ids": [],
+                    "status": "resolved" if member_id else "missing",
+                }
+                if not member_id:
+                    missing_fields_set.add(field_name)
+                    missing.append({"member": None, "field": field_name, "reason": "no_matching_member"})
                 continue
 
             field_schema = properties.get(field_name, {})
             effective_field_schema = effective_properties.get(field_name, {})
+            declared_unit = _declared_field_unit(field_schema)
             aliases = field_schema.get("aliases", []) if isinstance(field_schema, dict) else []
+
+            if not member_id:
+                row[field_name] = None
+                missing_fields_set.add(field_name)
+                missing.append({"member": None, "field": field_name, "reason": "no_supporting_evidence"})
+                field_prov[field_name] = {
+                    "value": None,
+                    "unit": declared_unit,
+                    "origin": "extracted",
+                    "evidence_ids": [],
+                    "status": "missing",
+                }
+                continue
 
             if field_name.lower() in {"attributes", "structured_data", "complete_data"}:
                 if member and member.attributes:
@@ -885,12 +979,35 @@ def execute_structural_query(
                         row[field_name] = member.attributes
                         for ev_id in valid_prov:
                             evidence_payload[ev_id] = {"evidence_id": ev_id, "member": member_id, "field": field_name}
+                        field_prov[field_name] = {
+                            "value": member.attributes,
+                            "unit": None,
+                            "origin": "extracted",
+                            "evidence_ids": sorted(valid_prov),
+                            "status": "extracted",
+                        }
                     else:
                         row[field_name] = None
+                        missing_fields_set.add(field_name)
                         missing.append({"member": member_id, "field": field_name, "reason": "no_valid_current_evidence"})
+                        field_prov[field_name] = {
+                            "value": None,
+                            "unit": None,
+                            "origin": "extracted",
+                            "evidence_ids": [],
+                            "status": "missing",
+                        }
                 else:
                     row[field_name] = None
+                    missing_fields_set.add(field_name)
                     missing.append({"member": member_id, "field": field_name, "reason": "no_supporting_evidence"})
+                    field_prov[field_name] = {
+                        "value": None,
+                        "unit": None,
+                        "origin": "extracted",
+                        "evidence_ids": [],
+                        "status": "missing",
+                    }
                 continue
 
             # Collect deterministic observations across ALL valid current-revision evidence records.
@@ -937,6 +1054,7 @@ def execute_structural_query(
                 # Unresolved conflict: never silently pick one value.
                 row[field_name] = None
                 conflicted_keys.add((member_id, field_name))
+                conflicted_fields.add(field_name)
                 conflict_record = _build_conflict_record(member_id, field_name, grouped)
                 conflicts.append(conflict_record)
                 for ev_id in conflict_record["evidence_ids"]:
@@ -946,36 +1064,85 @@ def execute_structural_query(
                         "field": field_name,
                         "status_override": "conflicting",
                     }
+                field_prov[field_name] = {
+                    "value": None,
+                    "unit": declared_unit,
+                    "origin": "extracted",
+                    "evidence_ids": list(conflict_record["evidence_ids"]),
+                    "status": "conflicting",
+                }
             elif len(grouped) == 1:
                 only = next(iter(grouped.values()))
                 val = only["value"]
+                resolved_unit = only["unit"] if only["unit"] is not None else declared_unit
                 if value_matches_field_schema(val, effective_field_schema):
                     row[field_name] = val
-                    for ev_id in sorted(only["evidence_ids"]):
+                    extracted_vals[field_name] = val
+                    extracted_units[field_name] = resolved_unit
+                    sorted_ev_ids = sorted(only["evidence_ids"])
+                    for ev_id in sorted_ev_ids:
+                        existing = evidence_payload.get(ev_id, {})
+                        if existing.get("status_override") == "conflicting":
+                            continue
                         evidence_payload[ev_id] = {
                             "evidence_id": ev_id,
                             "member": member_id,
                             "field": field_name,
-                            **({"unit": only["unit"]} if only["unit"] is not None else {}),
+                            **({"unit": resolved_unit} if resolved_unit is not None else {}),
                         }
+                    field_prov[field_name] = {
+                        "value": val,
+                        "unit": resolved_unit,
+                        "origin": "extracted",
+                        "evidence_ids": sorted_ev_ids,
+                        "status": "extracted",
+                    }
                 else:
                     row[field_name] = None
+                    missing_fields_set.add(field_name)
                     missing.append({"member": member_id, "field": field_name, "reason": "schema_type_mismatch"})
+                    field_prov[field_name] = {
+                        "value": None,
+                        "unit": declared_unit,
+                        "origin": "extracted",
+                        "evidence_ids": [],
+                        "status": "missing",
+                    }
             else:
                 row[field_name] = None
+                missing_fields_set.add(field_name)
                 missing.append({"member": member_id, "field": field_name, "reason": "no_supporting_evidence"})
+                field_prov[field_name] = {
+                    "value": None,
+                    "unit": declared_unit,
+                    "origin": "extracted",
+                    "evidence_ids": [],
+                    "status": "missing",
+                }
 
         rows.append(row)
+        member_extracted_values.append(extracted_vals)
+        member_extracted_units.append(extracted_units)
+        member_conflicted_fields.append(conflicted_fields)
+        member_missing_fields.append(missing_fields_set)
+        member_field_provenance.append(field_prov)
         for record in records:
             evidence_payload.setdefault(str(record.id), {"evidence_id": str(record.id), "member": member_id})
 
-    # Optional AI extraction for missing (non-conflicted) fields with strict field-level validation.
+    # Optional AI extraction ONLY for missing document-backed (non-conflicted, non-formula) fields.
     has_unresolved_missing = any(
-        (item["member"], item["field"]) not in conflicted_keys for item in missing
+        item["field"] not in formula_field_set and (item["member"], item["field"]) not in conflicted_keys
+        for item in missing
     )
     ai_records = list(ai_records_by_id.values())
+    ai_schema = _strip_formula_fields_for_ai(effective_schema, formula_field_set)
+    ai_rows = (
+        [{k: v for k, v in row.items() if k not in formula_field_set} for row in rows]
+        if formula_field_set
+        else rows
+    )
     ai_result = (
-        _ai_extract_missing(message, effective_schema, rows, ai_records, member_context)
+        _ai_extract_missing(message, ai_schema, ai_rows, ai_records, member_context)
         if member_ids and has_unresolved_missing and ai_records
         else None
     )
@@ -986,7 +1153,7 @@ def execute_structural_query(
                 continue
             member_id = member_ids[index]
             for field_name in properties:
-                if field_name == member_key:
+                if field_name == member_key or field_name in formula_field_set:
                     continue
                 if (member_id, field_name) in conflicted_keys:
                     continue
@@ -998,6 +1165,7 @@ def execute_structural_query(
 
                 citations = _find_field_ai_citations(ai_evidence, member_id, field_name)
                 effective_field_schema = effective_properties.get(field_name, {})
+                declared_unit = _declared_field_unit(properties.get(field_name, {}))
                 validation = validate_field_evidence(
                     db,
                     project_id=project_id,
@@ -1031,6 +1199,8 @@ def execute_structural_query(
                 if len(conflict_groups) > 1:
                     rows[index][field_name] = None
                     conflicted_keys.add((member_id, field_name))
+                    member_conflicted_fields[index].add(field_name)
+                    member_missing_fields[index].discard(field_name)
                     missing[:] = [
                         item for item in missing if not (item["member"] == member_id and item["field"] == field_name)
                     ]
@@ -1043,14 +1213,28 @@ def execute_structural_query(
                             "field": field_name,
                             "status_override": "conflicting",
                         }
+                    member_field_provenance[index][field_name] = {
+                        "value": None,
+                        "unit": declared_unit,
+                        "origin": "extracted",
+                        "evidence_ids": list(conflict_record["evidence_ids"]),
+                        "status": "conflicting",
+                    }
                     continue
 
+                resolved_unit = next(
+                    (u for u in validation.units_by_evidence.values() if u is not None),
+                    declared_unit,
+                )
                 rows[index][field_name] = cand_val
+                member_extracted_values[index][field_name] = cand_val
+                member_extracted_units[index][field_name] = resolved_unit
+                member_missing_fields[index].discard(field_name)
                 missing[:] = [
                     item for item in missing if not (item["member"] == member_id and item["field"] == field_name)
                 ]
                 for ev_id in validation.valid_evidence_ids:
-                    unit = validation.units_by_evidence.get(ev_id)
+                    unit = validation.units_by_evidence.get(ev_id) or resolved_unit
                     existing = evidence_payload.get(ev_id, {})
                     if existing.get("status_override") == "conflicting":
                         continue
@@ -1060,6 +1244,56 @@ def execute_structural_query(
                         "field": field_name,
                         **({"unit": unit} if unit is not None else {}),
                     }
+                member_field_provenance[index][field_name] = {
+                    "value": cand_val,
+                    "unit": resolved_unit,
+                    "origin": "extracted",
+                    "evidence_ids": sorted(validation.valid_evidence_ids),
+                    "status": "extracted",
+                }
+
+    # Execute deterministic formulas independently for each member AFTER extraction & validation.
+    if compiled_formulas:
+        for index, member_id in enumerate(target_member_ids):
+            calculated_vals, calc_results = evaluate_member_formulas(
+                member_id=member_id,
+                compiled_formulas=compiled_formulas,
+                execution_order=formula_order,
+                extracted_values=member_extracted_values[index],
+                extracted_units=member_extracted_units[index],
+                conflicted_fields=member_conflicted_fields[index],
+                missing_fields=member_missing_fields[index],
+                field_schemas=effective_properties,
+            )
+            for field_name in formula_order:
+                calc = calc_results[field_name]
+                rows[index][field_name] = calculated_vals[field_name]
+                member_field_provenance[index][field_name] = calc.to_provenance()
+                if calc.status == "blocked_conflict":
+                    _attach_blocked_formula(
+                        conflicts,
+                        member_id,
+                        field_name,
+                        calc.conflicting_dependencies,
+                        formula_deps_map,
+                    )
+                elif calc.status == "blocked_missing":
+                    missing.append(
+                        {
+                            "member": member_id or None,
+                            "field": field_name,
+                            "reason": "missing_formula_dependency",
+                            "dependencies": calc.missing_dependencies,
+                        }
+                    )
+                elif calc.status == "error":
+                    missing.append(
+                        {
+                            "member": member_id or None,
+                            "field": field_name,
+                            "reason": calc.error or "formula_calculation_error",
+                        }
+                    )
 
     # Load final evidence payload strictly scoped to project_id and valid revisions.
     evidence: list[dict[str, Any]] = []
@@ -1098,6 +1332,11 @@ def execute_structural_query(
         output_data = rows
     validate_output_against_schema(output_data, original_schema, use_effective_nullable=True)
 
+    provenance: list[dict[str, Any]] = [
+        {"member": member_id or None, "fields": member_field_provenance[index]}
+        for index, member_id in enumerate(target_member_ids)
+    ]
+
     any_non_null = any(
         value is not None
         for row in rows
@@ -1115,12 +1354,22 @@ def execute_structural_query(
 
     settings = get_settings()
     model_cfg = {
-        "method": "field_validated_evidence",
+        "method": "field_validated_evidence_with_formulas" if compiled_formulas else "field_validated_evidence",
         "effective_schema": effective_schema,
         "document_revision_ids": sorted({item["revision_id"] for item in evidence}),
         "embedding_model": settings.embedding_model,
         "embedding_dimensions": settings.embedding_dimensions,
         "retrieval_diagnostics": retrieval_diagnostics,
+        "formulas": {
+            name: {
+                "expression": cf.expression,
+                "dependencies": cf.dependencies,
+                "unit": cf.declared_unit or cf.inferred_unit,
+            }
+            for name, cf in compiled_formulas.items()
+        },
+        "formula_execution_order": formula_order,
+        "provenance": provenance,
     }
 
     query = StructuralQuery(
@@ -1147,4 +1396,5 @@ def execute_structural_query(
         "missing_fields": missing,
         "evidence": evidence,
         "conflicts": conflicts,
+        "provenance": provenance,
     }

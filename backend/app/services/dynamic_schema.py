@@ -2,6 +2,8 @@ import copy
 import json
 from typing import Any
 
+from ..formulas import FormulaError, canonical_unit_symbol, validate_object_formulas
+
 SUPPORTED_TYPES = {"object", "array", "string", "number", "integer", "boolean", "null"}
 SUPPORTED_KEYS = {
     "type",
@@ -13,6 +15,8 @@ SUPPORTED_KEYS = {
     "enum",
     "additionalProperties",
     "aliases",
+    "formula",
+    "unit",
 }
 OBJECT_ONLY_KEYS = {"properties", "required", "additionalProperties"}
 ARRAY_ONLY_KEYS = {"items"}
@@ -94,6 +98,18 @@ def _validate_node(node: Any, depth: int, property_count: list[int], path: str) 
             or any(not isinstance(value, str) or not value.strip() for value in aliases)
         ):
             raise SchemaValidationError(f"aliases must be a list of non-empty strings at {path}")
+
+    if "unit" in node and node["unit"] is not None:
+        try:
+            canonical_unit_symbol(node["unit"])
+        except FormulaError as exc:
+            raise SchemaValidationError(f"Invalid unit at {path}: {exc}") from exc
+
+    if "formula" in node:
+        if depth == 0:
+            raise SchemaValidationError(f"formula is only supported on object properties, not root schema ({path})")
+        if not isinstance(node["formula"], str) or not node["formula"].strip():
+            raise SchemaValidationError(f"formula must be a non-empty string at {path}")
 
     node_type = node.get("type")
     if isinstance(node_type, str):
@@ -178,6 +194,12 @@ def _validate_node(node: Any, depth: int, property_count: list[int], path: str) 
         for prop_name, child in properties.items():
             _validate_node(child, depth + 1, property_count, f"{path}.properties.{prop_name}")
 
+        # Validate custom `formula` and `unit` definitions across all properties of this object.
+        try:
+            validate_object_formulas(properties)
+        except FormulaError as exc:
+            raise SchemaValidationError(str(exc)) from exc
+
     if "array" in types:
         if "items" not in node:
             raise SchemaValidationError(f"Array schemas require items at {path}")
@@ -217,6 +239,17 @@ def output_item_schema(schema: dict[str, Any]) -> dict[str, Any]:
     if "object" in types:
         return schema
     raise SchemaValidationError("The output schema must be an object or an array of objects")
+
+
+def validate_schema_formulas(schema: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Validate and compile formulas defined on the root object or array-item object schema."""
+    validate_schema(schema)
+    item_schema = output_item_schema(schema)
+    properties = item_schema.get("properties", {})
+    try:
+        return validate_object_formulas(properties)
+    except FormulaError as exc:
+        raise SchemaValidationError(str(exc)) from exc
 
 
 def root_output_kind(schema: dict[str, Any]) -> str:

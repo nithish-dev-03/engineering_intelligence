@@ -3,10 +3,12 @@ import {
   AlertTriangle,
   BookmarkPlus,
   Bot,
+  Calculator,
   CheckCheck,
   CheckCircle2,
   Copy,
   FileSearch,
+  FileText,
   Info,
   Loader2,
   MessageSquare,
@@ -20,7 +22,7 @@ import {
   useGetSchemasQuery,
   useStructuralQueryMutation,
 } from '../../store/api/assistantApi';
-import type { StructuralQueryResponse } from '../../types/api';
+import type { FieldProvenance, StructuralQueryResponse } from '../../types/api';
 import './AssistantPage.css';
 
 const DEFAULT_SCHEMA = {
@@ -52,17 +54,35 @@ type ChatTurn = {
   error?: string;
 };
 
-function countSchemaFields(definition: Record<string, unknown> | null): number {
-  if (!definition) return 0;
+type SchemaFieldSummary = {
+  name: string;
+  origin: 'extracted' | 'derived';
+  formula?: string;
+  unit?: string;
+};
+
+function extractSchemaFields(definition: Record<string, unknown> | null): SchemaFieldSummary[] {
+  if (!definition) return [];
   const items = definition.items;
   const target =
     items && typeof items === 'object' && !Array.isArray(items)
       ? (items as Record<string, unknown>)
       : definition;
   const props = target.properties;
-  return props && typeof props === 'object' && !Array.isArray(props)
-    ? Object.keys(props).length
-    : 0;
+  if (!props || typeof props !== 'object' || Array.isArray(props)) return [];
+  return Object.entries(props as Record<string, unknown>).map(([name, rawSchema]) => {
+    const schema = rawSchema && typeof rawSchema === 'object' && !Array.isArray(rawSchema)
+      ? (rawSchema as Record<string, unknown>)
+      : {};
+    const formula = typeof schema.formula === 'string' && schema.formula.trim() ? schema.formula.trim() : undefined;
+    const unit = typeof schema.unit === 'string' && schema.unit.trim() ? schema.unit.trim() : undefined;
+    return {
+      name,
+      origin: formula ? 'derived' : 'extracted',
+      formula,
+      unit,
+    };
+  });
 }
 
 function statusVariant(status: string): 'success' | 'warning' | 'error' | 'neutral' {
@@ -114,7 +134,9 @@ export function AssistantPage() {
     }
   }, [selected, schemaText]);
 
-  const fieldCount = countSchemaFields(parsedSchema.value);
+  const schemaFields = useMemo(() => extractSchemaFields(parsedSchema.value), [parsedSchema.value]);
+  const fieldCount = schemaFields.length;
+  const derivedCount = schemaFields.filter((f) => f.origin === 'derived').length;
   const latestResponse = [...turns].reverse().find((turn) => turn.response)?.response;
 
   useEffect(() => {
@@ -287,6 +309,47 @@ export function AssistantPage() {
                   }}
                 />
               </div>
+
+              {schemaFields.length > 0 && (
+                <div className="asst-schema-fields">
+                  <div className="asst-schema-fields-head">
+                    <span>Field sources</span>
+                    <span>
+                      {schemaFields.length - derivedCount} extracted · {derivedCount} formula
+                    </span>
+                  </div>
+                  <ul className="asst-schema-field-list">
+                    {schemaFields.map((field) => (
+                      <li className="asst-schema-field-item" key={field.name}>
+                        <div className="asst-schema-field-top">
+                          <span className="asst-schema-field-name">{field.name}</span>
+                          <span className="asst-schema-field-meta">
+                            {field.unit && <span className="asst-unit-tag">{field.unit}</span>}
+                            <span
+                              className={`asst-origin-badge asst-origin-badge--${field.origin}`}
+                            >
+                              {field.origin === 'derived' ? (
+                                <>
+                                  <Calculator size={11} aria-hidden="true" />
+                                  Formula
+                                </>
+                              ) : (
+                                <>
+                                  <FileText size={11} aria-hidden="true" />
+                                  Extracted
+                                </>
+                              )}
+                            </span>
+                          </span>
+                        </div>
+                        {field.formula && (
+                          <code className="asst-formula-expr">= {field.formula}</code>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
 
             {isTemporary && (
@@ -474,6 +537,19 @@ export function AssistantPage() {
   );
 }
 
+function formatProvValue(value: unknown, unit?: string | null): string {
+  if (value === null || value === undefined) return 'null';
+  const base = typeof value === 'object' ? JSON.stringify(value) : String(value);
+  return unit ? `${base} ${unit}` : base;
+}
+
+function provStatusVariant(status: string): 'success' | 'warning' | 'error' | 'neutral' {
+  if (status === 'calculated' || status === 'extracted' || status === 'resolved') return 'success';
+  if (status === 'blocked_missing' || status === 'missing') return 'warning';
+  if (status === 'blocked_conflict' || status === 'conflicting' || status === 'error') return 'error';
+  return 'neutral';
+}
+
 function StructuralResult({
   result,
   schemaLabel,
@@ -493,6 +569,19 @@ function StructuralResult({
       : [];
   const columns = Array.from(new Set(rows.flatMap((row) => Object.keys(row || {}))));
   const responseDataJson = JSON.stringify(result.data, null, 2) ?? 'null';
+  const provenance = result.provenance || [];
+
+  const columnMeta = useMemo(() => {
+    const map: Record<string, { derived: boolean; unit?: string | null }> = {};
+    for (const memberProv of provenance) {
+      for (const [fieldName, meta] of Object.entries(memberProv.fields || {})) {
+        if (!map[fieldName]) {
+          map[fieldName] = { derived: meta.origin === 'derived', unit: meta.unit };
+        }
+      }
+    }
+    return map;
+  }, [provenance]);
 
   const copyResponseData = async () => {
     try {
@@ -519,11 +608,22 @@ function StructuralResult({
           <table className="asst-table">
             <thead>
               <tr>
-                {columns.map((column) => (
-                  <th scope="col" key={column}>
-                    {column.replaceAll('_', ' ')}
-                  </th>
-                ))}
+                {columns.map((column) => {
+                  const meta = columnMeta[column];
+                  return (
+                    <th scope="col" key={column}>
+                      <span className="asst-th-content">
+                        <span>{column.replaceAll('_', ' ')}</span>
+                        {meta?.derived && (
+                          <span className="asst-th-fn" title="Calculated by formula engine">
+                            f
+                          </span>
+                        )}
+                        {meta?.unit && <span className="asst-th-unit">({meta.unit})</span>}
+                      </span>
+                    </th>
+                  );
+                })}
               </tr>
             </thead>
             <tbody>
@@ -583,6 +683,114 @@ function StructuralResult({
         <pre className="asst-json-pre">{responseDataJson}</pre>
       </section>
 
+      {provenance.length > 0 && (
+        <section className="asst-provenance">
+          <div className="asst-evidence-head">
+            <h3>Field provenance &amp; calculations</h3>
+            <span className="asst-badge-mono">{provenance.length}</span>
+          </div>
+          {provenance.map((memberProv, memberIndex) => {
+            const entries = Object.entries(memberProv.fields || {});
+            const derivedEntries = entries.filter(([, meta]) => meta.origin === 'derived').length;
+            return (
+              <details
+                className="asst-provenance-member"
+                key={memberProv.member || `member-${memberIndex}`}
+                open={derivedEntries > 0}
+              >
+                <summary>
+                  <span>{memberProv.member || 'Result'}</span>
+                  <span className="asst-unit-tag">
+                    {entries.length - derivedEntries} extracted · {derivedEntries} derived
+                  </span>
+                </summary>
+                <div className="asst-provenance-grid">
+                  {entries.map(([fieldName, meta]: [string, FieldProvenance]) => {
+                    const isDerived = meta.origin === 'derived';
+                    const depEntries = Object.entries(meta.dependency_values || {});
+                    return (
+                      <div className="asst-prov-row" key={fieldName}>
+                        <div className="asst-prov-top">
+                          <span className="asst-prov-left">
+                            <span className="asst-prov-field">{fieldName}</span>
+                            <span
+                              className={`asst-origin-badge asst-origin-badge--${isDerived ? 'derived' : 'extracted'}`}
+                            >
+                              {isDerived ? (
+                                <>
+                                  <Calculator size={11} aria-hidden="true" />
+                                  Derived
+                                </>
+                              ) : (
+                                <>
+                                  <FileText size={11} aria-hidden="true" />
+                                  {meta.origin === 'identifier' ? 'Identifier' : 'Extracted'}
+                                </>
+                              )}
+                            </span>
+                            <span
+                              className={`asst-status-pill asst-status-pill--${provStatusVariant(meta.status)}`}
+                            >
+                              {meta.status}
+                            </span>
+                          </span>
+                          <span className="asst-prov-value">
+                            {formatProvValue(meta.value, meta.unit)}
+                          </span>
+                        </div>
+
+                        {isDerived ? (
+                          <div className="asst-prov-detail">
+                            {meta.formula && (
+                              <span>
+                                Formula: <code>{meta.formula}</code>
+                              </span>
+                            )}
+                            {depEntries.length > 0 && (
+                              <span>
+                                Inputs:{' '}
+                                {depEntries
+                                  .map(
+                                    ([dep, val]) =>
+                                      `${dep}=${formatProvValue(val, meta.dependency_units?.[dep])}`,
+                                  )
+                                  .join(', ')}
+                              </span>
+                            )}
+                            {meta.missing_dependencies && meta.missing_dependencies.length > 0 && (
+                              <span className="asst-prov-error">
+                                Missing dependencies: {meta.missing_dependencies.join(', ')}
+                              </span>
+                            )}
+                            {meta.conflicting_dependencies && meta.conflicting_dependencies.length > 0 && (
+                              <span className="asst-prov-error">
+                                Blocked by conflicting dependencies:{' '}
+                                {meta.conflicting_dependencies.join(', ')}
+                              </span>
+                            )}
+                            {meta.error &&
+                              meta.status === 'error' && (
+                                <span className="asst-prov-error">Error: {meta.error}</span>
+                              )}
+                          </div>
+                        ) : meta.evidence_ids && meta.evidence_ids.length > 0 ? (
+                          <div className="asst-prov-detail">
+                            <span>
+                              Linked evidence: {meta.evidence_ids.length}{' '}
+                              {meta.evidence_ids.length === 1 ? 'record' : 'records'}
+                            </span>
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              </details>
+            );
+          })}
+        </section>
+      )}
+
       <section className="asst-evidence">
         <div className="asst-evidence-head">
           <h3>Supporting evidence</h3>
@@ -614,17 +822,33 @@ function StructuralResult({
         {result.missing_fields.length > 0 && (
           <div className="asst-notice asst-notice--warning">
             <Info size={15} aria-hidden="true" />
-            <span>Missing fields were kept as null because no supporting evidence was found.</span>
+            <span>
+              {result.missing_fields.length}{' '}
+              {result.missing_fields.length === 1 ? 'field was' : 'fields were'} kept as null due to missing evidence, missing dependencies, or calculation errors.
+            </span>
           </div>
         )}
 
         {result.conflicts?.length > 0 && (
           <div className="asst-notice asst-notice--error">
             <AlertTriangle size={15} aria-hidden="true" />
-            <span>
-              {result.conflicts.length}{' '}
-              {result.conflicts.length === 1 ? 'conflict was' : 'conflicts were'} detected in project evidence. Review source citations before relying on these values.
-            </span>
+            <div className="asst-conflict-list">
+              <span>
+                {result.conflicts.length}{' '}
+                {result.conflicts.length === 1 ? 'conflict was' : 'conflicts were'} detected in project evidence. Review source citations before relying on these values.
+              </span>
+              {result.conflicts.map((conflict, idx) => {
+                const blocked = Array.isArray(conflict.blocked_formulas)
+                  ? (conflict.blocked_formulas as string[])
+                  : [];
+                return (
+                  <span key={idx}>
+                    {String(conflict.member || '')}.{String(conflict.field || '')}
+                    {blocked.length > 0 ? ` — blocked formulas: ${blocked.join(', ')}` : ''}
+                  </span>
+                );
+              })}
+            </div>
           </div>
         )}
       </section>

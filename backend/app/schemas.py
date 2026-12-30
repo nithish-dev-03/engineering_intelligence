@@ -47,6 +47,7 @@ class StructuralQueryOut(BaseModel):
     missing_fields: list[dict[str, Any]]
     evidence: list[dict[str, Any]]
     conflicts: list[dict[str, Any]]
+    provenance: list[dict[str, Any]] = Field(default_factory=list)
 
 class StructuralQueryHistoryOut(BaseModel):
     query_id: UUID

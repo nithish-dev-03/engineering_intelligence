@@ -214,7 +214,17 @@ def structural_query(project_id: UUID, payload: StructuralQueryRequest, db: Sess
 def get_structural_query(project_id: UUID, query_id: UUID, db: Session = Depends(get_db)):
     query = db.query(StructuralQuery).filter_by(id=query_id, project_id=project_id).one_or_none()
     if not query: raise HTTPException(404, "Query not found")
-    return {"query_id": query.id, "schema_version": query.schema_version, "status": query.validation_status, "data": query.extracted_output, "missing_fields": query.missing_fields, "evidence": query.retrieval_evidence_ids, "conflicts": query.conflicts}
+    model_cfg = query.model_configuration if isinstance(query.model_configuration, dict) else {}
+    return {
+        "query_id": query.id,
+        "schema_version": query.schema_version,
+        "status": query.validation_status,
+        "data": query.extracted_output,
+        "missing_fields": query.missing_fields,
+        "evidence": query.retrieval_evidence_ids,
+        "conflicts": query.conflicts,
+        "provenance": model_cfg.get("provenance", []),
+    }
 
 @router.get("/projects/{project_id}/assistant/queries", response_model=list[StructuralQueryHistoryOut])
 def list_structural_queries(project_id: UUID, db: Session = Depends(get_db)):
