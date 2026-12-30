@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     chat_model: str | None = None
     embedding_model: str | None = None
     pdf_read_model: str | None = None
+    structural_extraction_model: str | None = None
     embedding_dimensions: int = 768
     ai_temperature: float = 0
     ai_max_retries: int = 2
@@ -36,6 +37,9 @@ class Settings(BaseSettings):
     max_documents_per_project: int = 100
     pdf_render_dpi: int = 180
     retrieval_top_k: int = 10
+    semantic_retrieval_weight: float = 0.5
+    keyword_retrieval_weight: float = 0.5
+    max_evidence_context_chars: int = 24000
     cors_origins: str = "http://localhost:5173"
 
     @field_validator("embedding_dimensions")

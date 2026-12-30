@@ -8,5 +8,7 @@ export interface Member { id: string; member_id: string; member_type: string; at
 export interface Evidence { id: string; document_id: string; revision_id: string; source_type: string; location: Record<string, unknown>; original_text: string; extraction_method: string; status: EvidenceStatus; }
 export interface AssistantSource { evidence_id: string; source_type: string; location: Record<string, unknown>; original_text: string; status: EvidenceStatus; }
 export interface AssistantResponse { answer: string; verified: boolean; sources: AssistantSource[]; }
+export interface OutputSchema { id: string; project_id: string; name: string; description: string | null; schema_definition: Record<string, unknown>; version: number; is_active: boolean; created_at: string; updated_at: string; }
+export interface StructuralQueryResponse { query_id: string; schema_version: number | null; status: string; data: unknown; missing_fields: Array<Record<string, unknown>>; evidence: Array<Record<string, unknown>>; conflicts: Array<Record<string, unknown>>; }
 export interface ApiError { detail?: string; message?: string; }
 

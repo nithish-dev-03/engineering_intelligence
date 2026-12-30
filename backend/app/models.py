@@ -1,8 +1,9 @@
 from datetime import datetime
 from enum import StrEnum
 from uuid import UUID, uuid4
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, JSON, func, UniqueConstraint
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, JSON, func, UniqueConstraint, Boolean
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from pgvector.sqlalchemy import Vector
 from .database import Base
 
 class ProcessingStatus(StrEnum): pending="pending"; processing="processing"; completed="completed"; failed="failed"; skipped="skipped"
@@ -79,4 +80,49 @@ class StructuralMember(Base):
     status: Mapped[str] = mapped_column(String(30), default="requires_review")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     __table_args__ = (UniqueConstraint("project_id", "member_id", name="uq_project_member"),)
+
+class ProjectOutputSchema(Base):
+    __tablename__ = "project_output_schemas"
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str | None] = mapped_column(Text)
+    schema_definition: Mapped[dict] = mapped_column(JSON, default=dict)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    __table_args__ = (UniqueConstraint("project_id", "name", "version", name="uq_project_schema_version"),)
+
+class DocumentChunk(Base):
+    __tablename__ = "document_chunks"
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    document_id: Mapped[UUID] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"), index=True)
+    revision_id: Mapped[UUID] = mapped_column(ForeignKey("document_revisions.id", ondelete="CASCADE"), index=True)
+    page_number: Mapped[int | None] = mapped_column(Integer)
+    chunk_index: Mapped[int] = mapped_column(Integer)
+    content: Mapped[str] = mapped_column(Text)
+    chunk_metadata: Mapped[dict] = mapped_column("metadata", JSON, default=dict)
+    embedding: Mapped[list | None] = mapped_column(Vector(768))
+    embedding_model: Mapped[str | None] = mapped_column(String(200))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (UniqueConstraint("revision_id", "chunk_index", name="uq_revision_chunk"),)
+
+class StructuralQuery(Base):
+    __tablename__ = "structural_queries"
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    user_message: Mapped[str] = mapped_column(Text)
+    schema_id: Mapped[UUID | None] = mapped_column(ForeignKey("project_output_schemas.id", ondelete="SET NULL"), index=True)
+    schema_version: Mapped[int | None] = mapped_column(Integer)
+    schema_definition: Mapped[dict] = mapped_column(JSON, default=dict)
+    retrieval_evidence_ids: Mapped[list] = mapped_column(JSON, default=list)
+    extracted_output: Mapped[dict] = mapped_column(JSON, default=dict)
+    missing_fields: Mapped[list] = mapped_column(JSON, default=list)
+    conflicts: Mapped[list] = mapped_column(JSON, default=list)
+    model_configuration: Mapped[dict] = mapped_column(JSON, default=dict)
+    validation_status: Mapped[str] = mapped_column(String(40), default="completed")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

@@ -6,3 +6,11 @@
  .markdown-content blockquote{margin:10px 0 0;padding:8px 10px;border-left:3px solid var(--primary);background:var(--surface);color:var(--muted);font-size:11px}
  .source-attributes{margin:8px 0;padding:8px;background:var(--surface-muted);border:1px solid var(--border);border-radius:5px;overflow:auto;max-height:180px;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,monospace;font-size:10px;line-height:1.45;color:var(--text)}
  .json-section{border-top:1px solid var(--border);padding:18px}.json-section h3{font-size:13px;margin:0 0 10px}.member-json{margin:0;padding:14px;background:var(--surface-muted);border:1px solid var(--border);border-radius:7px;overflow:auto;max-height:340px;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,monospace;font-size:11px;line-height:1.5;color:var(--text)}
+.json-output{margin:18px 0;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--surface-muted)}.json-output-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 13px;border-bottom:1px solid var(--border)}.json-output-head h3{margin:0 0 3px}.copy-button{flex:none;padding:8px 10px}.json-output pre{margin:0;padding:14px;max-height:360px;overflow:auto;color:var(--text);font:11px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--surface)}
+.members-layout{align-items:start}
+.detail-panel{max-height:max(420px,calc(100vh - 220px));overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--muted) var(--surface-muted)}
+.detail-panel>.panel-head{position:sticky;top:0;z-index:1;background:var(--surface)}
+.detail-panel::-webkit-scrollbar{width:8px;height:8px}
+.detail-panel::-webkit-scrollbar-track{background:var(--surface-muted);border-radius:0 10px 10px 0}
+.detail-panel::-webkit-scrollbar-thumb{background:var(--muted);border-radius:999px;border:2px solid var(--surface-muted)}
+.detail-panel::-webkit-scrollbar-thumb:hover{background:var(--primary)}

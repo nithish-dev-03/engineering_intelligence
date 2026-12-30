@@ -81,7 +81,7 @@ def _deterministic_attributes(member_id: str, records: list[EvidenceRecord], evi
 
 def _ai_attributes(db: Session, member_id: str, member_type: str, records: list[EvidenceRecord]) -> dict | None:
     try:
-        model = configured_chat_model()
+        model = configured_chat_model("structural_extraction")
     except (ModelConfigurationError, Exception):
         return None
     evidence = "\n\n".join(f"EVIDENCE_ID={record.id}\nSOURCE={record.source_type}\nLOCATION={record.location}\n{(record.original_text or '')[:3500]}" for record in records[:8])

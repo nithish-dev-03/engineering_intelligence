@@ -5,12 +5,14 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 from .core.config import get_settings
 from .database import SessionLocal, get_db
-from .models import Document, DocumentRevision, EvidenceRecord, ProcessingJob, Project, StructuralMember
-from .schemas import DocumentOut, EvidenceOut, MemberOut, ProjectCreate, ProjectOut, ProjectUpdate
+from .models import Document, DocumentRevision, EvidenceRecord, ProcessingJob, Project, ProjectOutputSchema, StructuralMember, StructuralQuery
+from .schemas import DocumentOut, EvidenceOut, MemberOut, OutputSchemaCreate, OutputSchemaOut, OutputSchemaUpdate, ProjectCreate, ProjectOut, ProjectUpdate, StructuralQueryHistoryOut, StructuralQueryOut, StructuralQueryRequest
 from .services.file_validation import stream_upload
 from .services.assistant import evidence_answer
 from .services.processing import process_document
 from .services.member_extraction import normalize_members
+from .services.dynamic_schema import SchemaValidationError, validate_schema
+from .services.structural_query import execute_structural_query
 from .workers.celery_app import process_document_task
 
 router = APIRouter(prefix="/api/v1")
@@ -129,11 +131,77 @@ def member_evidence(project_id: UUID, member_id: str, db: Session = Depends(get_
     normalized = member_id.replace("-", "")
     return db.query(EvidenceRecord).filter(EvidenceRecord.project_id == project_id, or_(EvidenceRecord.original_text.ilike(f"%{member_id}%"), EvidenceRecord.original_text.ilike(f"%{normalized}%"))).order_by(EvidenceRecord.created_at.desc()).limit(30).all()
 
+@router.post("/projects/{project_id}/schemas", response_model=OutputSchemaOut, status_code=201)
+def create_output_schema(project_id: UUID, payload: OutputSchemaCreate, db: Session = Depends(get_db)):
+    if not db.get(Project, project_id): raise HTTPException(404, "Project not found")
+    try: validate_schema(payload.schema_definition)
+    except SchemaValidationError as exc: raise HTTPException(422, str(exc)) from exc
+    latest = db.query(ProjectOutputSchema).filter_by(project_id=project_id, name=payload.name).order_by(ProjectOutputSchema.version.desc()).first()
+    schema = ProjectOutputSchema(project_id=project_id, name=payload.name, description=payload.description, schema_definition=payload.schema_definition, version=(latest.version + 1 if latest else 1))
+    db.add(schema); db.commit(); db.refresh(schema); return schema
+
+@router.get("/projects/{project_id}/schemas", response_model=list[OutputSchemaOut])
+def list_output_schemas(project_id: UUID, db: Session = Depends(get_db)):
+    if not db.get(Project, project_id): raise HTTPException(404, "Project not found")
+    return db.query(ProjectOutputSchema).filter_by(project_id=project_id, is_active=True).order_by(ProjectOutputSchema.name, ProjectOutputSchema.version.desc()).all()
+
+@router.get("/projects/{project_id}/schemas/{schema_id}", response_model=OutputSchemaOut)
+def get_output_schema(project_id: UUID, schema_id: UUID, db: Session = Depends(get_db)):
+    schema = db.query(ProjectOutputSchema).filter_by(id=schema_id, project_id=project_id).one_or_none()
+    if not schema: raise HTTPException(404, "Schema not found")
+    return schema
+
+@router.patch("/projects/{project_id}/schemas/{schema_id}", response_model=OutputSchemaOut)
+def update_output_schema(project_id: UUID, schema_id: UUID, payload: OutputSchemaUpdate, db: Session = Depends(get_db)):
+    current = db.query(ProjectOutputSchema).filter_by(id=schema_id, project_id=project_id).one_or_none()
+    if not current: raise HTTPException(404, "Schema not found")
+    definition = payload.schema_definition or current.schema_definition
+    try: validate_schema(definition)
+    except SchemaValidationError as exc: raise HTTPException(422, str(exc)) from exc
+    name = payload.name or current.name
+    latest = db.query(ProjectOutputSchema).filter_by(project_id=project_id, name=name).order_by(ProjectOutputSchema.version.desc()).first()
+    current.is_active = False
+    replacement = ProjectOutputSchema(project_id=project_id, name=name, description=payload.description if payload.description is not None else current.description, schema_definition=definition, version=(latest.version + 1 if latest else current.version + 1), is_active=payload.is_active if payload.is_active is not None else True)
+    db.add(replacement); db.commit(); db.refresh(replacement); return replacement
+
+@router.delete("/projects/{project_id}/schemas/{schema_id}", status_code=204)
+def delete_output_schema(project_id: UUID, schema_id: UUID, db: Session = Depends(get_db)):
+    schema = db.query(ProjectOutputSchema).filter_by(id=schema_id, project_id=project_id).one_or_none()
+    if not schema: raise HTTPException(404, "Schema not found")
+    schema.is_active = False; db.commit()
+
 @router.post("/projects/{project_id}/assistant/chat")
 def assistant_chat(project_id: UUID, payload: dict, db: Session = Depends(get_db)):
     message = payload.get("message")
     if not isinstance(message, str) or not message.strip(): raise HTTPException(422, "message is required")
     return evidence_answer(db, project_id, message)
+
+@router.post("/projects/{project_id}/assistant/query", response_model=StructuralQueryOut)
+def structural_query(project_id: UUID, payload: StructuralQueryRequest, db: Session = Depends(get_db)):
+    if not db.get(Project, project_id): raise HTTPException(404, "Project not found")
+    if (payload.schema_id is None) == (payload.schema_definition is None):
+        raise HTTPException(422, "Provide exactly one of schema_id or schema_definition")
+    schema_id = payload.schema_id
+    schema_version = None
+    if schema_id:
+        saved = db.query(ProjectOutputSchema).filter_by(id=schema_id, project_id=project_id, is_active=True).one_or_none()
+        if not saved: raise HTTPException(404, "Schema not found in this project")
+        definition = saved.schema_definition; schema_version = saved.version
+    else:
+        definition = payload.schema_definition
+    try: return execute_structural_query(db, project_id, payload.message, definition, schema_id, schema_version)
+    except SchemaValidationError as exc: raise HTTPException(422, str(exc)) from exc
+
+@router.get("/projects/{project_id}/assistant/queries/{query_id}")
+def get_structural_query(project_id: UUID, query_id: UUID, db: Session = Depends(get_db)):
+    query = db.query(StructuralQuery).filter_by(id=query_id, project_id=project_id).one_or_none()
+    if not query: raise HTTPException(404, "Query not found")
+    return {"query_id": query.id, "schema_version": query.schema_version, "status": query.validation_status, "data": query.extracted_output, "missing_fields": query.missing_fields, "evidence": query.retrieval_evidence_ids, "conflicts": query.conflicts}
+
+@router.get("/projects/{project_id}/assistant/queries", response_model=list[StructuralQueryHistoryOut])
+def list_structural_queries(project_id: UUID, db: Session = Depends(get_db)):
+    if not db.get(Project, project_id): raise HTTPException(404, "Project not found")
+    return [{"query_id": query.id, "user_message": query.user_message, "schema_id": query.schema_id, "schema_version": query.schema_version, "status": query.validation_status, "created_at": query.created_at} for query in db.query(StructuralQuery).filter_by(project_id=project_id).order_by(StructuralQuery.created_at.desc()).limit(100).all()]
 
 @router.get("/health")
 def health(): return {"status": "ok", "service": settings.app_name}
